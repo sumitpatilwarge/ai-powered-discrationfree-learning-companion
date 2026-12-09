@@ -46,7 +46,18 @@ def decide_memory_action(
 
     for memory in existing_memories:
 
-        if memory.category != new_memory["category"]:
+        # Compare memories across categories (not just same category)
+        # This allows related facts like "skill" and "interest" to influence each other
+        category_match = memory.category == new_memory["category"]
+
+        if not category_match:
+            # Still include in context but note different category
+            existing_context += (
+                f"ID: {memory.id} (category: {memory.category})\n"
+                f"Category: {memory.category}\n"
+                f"Content: {memory.content}\n\n"
+            )
+            existing_context += "[NOTE: Different category from new memory]\n\n"
             continue
 
         existing_context += (

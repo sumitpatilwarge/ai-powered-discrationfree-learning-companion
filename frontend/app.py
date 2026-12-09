@@ -1,7 +1,5 @@
-
 import streamlit as st
 import requests
-
 
 # -----------------------------
 # CUSTOM CSS
@@ -54,106 +52,225 @@ API_URL = "http://127.0.0.1:8000"
 
 
 # -----------------------------
-# BACKEND FUNCTIONS
+# AUTH STATE MANAGEMENT
 # -----------------------------
 
-# Fetch conversation history
-def get_conversations():
-
-    try:
-        response = requests.get(
-            f"{API_URL}/conversations",
-            timeout=10
-        )
-
-        response.raise_for_status()
-
-        return response.json()
-
-    except requests.exceptions.RequestException:
-        return []
+def init_auth_state():
+    """Initialize authentication-related session state variables."""
+    if "auth_token" not in st.session_state:
+        st.session_state.auth_token = None
+    if "user_id" not in st.session_state:
+        st.session_state.user_id = None
+    if "username" not in st.session_state:
+        st.session_state.username = None
+    if "authenticated" not in st.session_state:
+        st.session_state.authenticated = False
 
 
-# Fetch messages from a conversation
-def get_messages(conversation_id):
-
-    try:
-        response = requests.get(
-            f"{API_URL}/conversations/{conversation_id}/messages",
-            timeout=10
-        )
-
-        response.raise_for_status()
-
-        return response.json()
-
-    except requests.exceptions.RequestException:
-        return []
+init_auth_state()
 
 
-# Fetch saved user memories
-def get_memories():
-
-    try:
-        response = requests.get(
-            f"{API_URL}/memories",
-            timeout=10
-        )
-
-        response.raise_for_status()
-
-        return response.json()
-
-    except requests.exceptions.RequestException:
-        return []
+# -----------------------------
+# AUTH FUNCTIONS
+# -----------------------------
 
 
-# Delete a saved memory
-def delete_memory(memory_id):
-
-    try:
-        response = requests.delete(
-            f"{API_URL}/memories/{memory_id}",
-            timeout=10
-        )
-
-        response.raise_for_status()
-
-        return True
-
-    except requests.exceptions.RequestException as e:
-        st.sidebar.error(f"Memory deletion failed: {e}")
-        return False
+def set_auth_token(token, user_id, username):
+    """Store JWT token and user info in session state."""
+    st.session_state.auth_token = token
+    st.session_state.user_id = user_id
+    st.session_state.username = username
+    st.session_state.authenticated = True
 
 
-# Upload PDF to FastAPI
+def clear_auth_token():
+    """Clear authentication session state."""
+    st.session_state.auth_token = None
+    st.session_state.user_id = None
+    st.session_state.username = None
+    st.session_state.authenticated = False
 
-# Upload PDF to FastAPI
-def upload_pdf(uploaded_file):
 
-    try:
-        response = requests.post(
-            f"{API_URL}/upload-pdf",
-            files={
-                "file": (
-                    uploaded_file.name,
-                    uploaded_file.getvalue(),
-                    "application/pdf"
+def is_authenticated():
+    """Check if user is authenticated."""
+    return st.session_state.authenticated and st.session_state.auth_token is not None
+
+
+def get_auth_headers():
+    """Get authorization headers for API requests."""
+    if st.session_state.auth_token:
+        return {"Authorization": f"Bearer {st.session_state.auth_token}"}
+    return {}
+
+
+# -----------------------------
+# AUTH FORMS
+# -----------------------------
+
+
+def show_login_form():
+    """Display login form in sidebar."""
+    st.sidebar.title("🔑 Login")
+    with st.form(key="login_form", clear_on_submit=True):
+        username = st.text_input("Username", key="login_username")
+        password = st.password_input("Password", key="login_password")
+        login_button = st.form_submit_button("Login", use_container_width=True)
+
+        if login_button and username and password:
+            try:
+                response = requests.post(
+                    f"{API_URL}/auth/login",
+                    data={"username": username, "password": password},
+                    timeout=10
                 )
-            },
-            data={
-                "conversation_id": st.session_state.conversation_id
-            },
-            timeout=120
+
+                if response.status_code == 422:
+                    st.sidebar.error("Invalid username or password")
+                elif response.status_code == 200:
+                    data = response.json()
+                    set_auth_token(
+                        data["access_token"],
+                        data["user"]["id"],
+                        data["user"]["username"]
+                    )
+                    st.sidebar.success(f"Welcome back, {username}!")
+                    st.rerun()
+                else:
+                    st.sidebar.error(response.json().get("detail", "Login failed"))
+
+            except requests.exceptions.ConnectionError:
+                st.sidebar.error("Cannot connect to backend. Is FastAPI running?")
+            except requests.exceptions.RequestException as e:
+                st.sidebar.error(f"Login error: {e}")
+
+
+def show_register_form():
+    """Display register form in sidebar."""
+    st.sidebar.title("📝 Register")
+    with st.form(key="register_form", clear_on_submit=True):
+        new_username = st.text_input("Choose a username", key="reg_username")
+        new_password = st.password_input("Choose a password", key="reg_password")
+        register_button = st.form_submit_button("Register", use_container_width=True)
+
+        if register_button and new_username and new_password:
+            try:
+                response = requests.post(
+                    f"{API_URL}/auth/register",
+                    data={"username": new_username, "password": new_password},
+                    timeout=10
+                )
+
+                if response.status_code == 200:
+                    data = response.json()
+                    set_auth_token(
+                        data["access_token"],
+                        data["user"]["id"],
+                        data["user"]["username"]
+                    )
+                    st.sidebar.success(f"Account created! Welcome, {new_username}!")
+                    st.rerun()
+                elif response.status_code == 400:
+                    st.sidebar.error("Username already registered")
+                else:
+                    st.sidebar.error(response.json().get("detail", "Registration failed"))
+
+            except requests.exceptions.ConnectionError:
+                st.sidebar.error("Cannot connect to backend. Is FastAPI running?")
+            except requests.exceptions.RequestException as e:
+                st.sidebar.error(f"Registration error: {e}")
+
+
+def show_logout_button():
+    """Display logout button in sidebar when authenticated."""
+    if st.sidebar.button("👋 Logout", use_container_width=True):
+        clear_auth_token()
+        st.rerun()
+
+
+# -----------------------------
+# API FUNCTIONS (with auth)
+# -----------------------------
+
+
+def safe_api_call(method, endpoint, **kwargs):
+    """Make API request with auth headers, handling 401 errors."""
+    headers = get_auth_headers()
+    headers.update(kwargs.pop("headers", {}))
+
+    try:
+        response = requests.request(
+            method,
+            f"{API_URL}{endpoint}",
+            timeout=kwargs.pop("timeout", 30),
+            headers=headers,
+            **{k: v for k, v in kwargs.items() if k not in ["headers"]}
         )
 
-        response.raise_for_status()
+        # Handle token expiration (401)
+        if response.status_code == 401:
+            clear_auth_token()
+            st.error("Your session has expired. Please log in again.")
+            st.rerun()
+            return None
 
-        return response.json()
+        response.raise_for_status()
+        return response
+
+    except requests.exceptions.HTTPError as e:
+        if response.status_code == 401:
+            clear_auth_token()
+            st.error("Your session has expired. Please log in again.")
+            st.rerun()
+        else:
+            st.error(f"API error: {e}")
+        return None
+
+    except requests.exceptions.ConnectionError:
+        st.error("Cannot connect to the backend. Is FastAPI running?")
+        return None
+
+    except requests.exceptions.Timeout:
+        st.error("The request timed out. Please try again.")
+        return None
 
     except requests.exceptions.RequestException as e:
-        st.error(f"PDF upload failed: {e}")
+        st.error(f"Request failed: {e}")
         return None
+
+
+def get_conversations():
+    """Fetch conversation history with auth."""
+    return safe_api_call("GET", "/conversations").json() if safe_api_call("GET", "/conversations") else []
+
+
+def get_messages(conversation_id):
+    """Fetch messages from a conversation with auth."""
+    return safe_api_call("GET", f"/conversations/{conversation_id}/messages").json() if safe_api_call("GET", f"/conversations/{conversation_id}/messages") else []
+
+
+def get_memories():
+    """Fetch saved user memories with auth."""
+    return safe_api_call("GET", "/memories").json() if safe_api_call("GET", "/memories") else []
+
+
+def delete_memory(memory_id):
+    """Delete a saved memory with auth."""
+    return safe_api_call("DELETE", f"/memories/{memory_id}").ok if safe_api_call("DELETE", f"/memories/{memory_id}") else False
+
+
+def upload_pdf(uploaded_file, conversation_id):
+    """Upload PDF to FastAPI with auth."""
+    files = {
+        "file": (uploaded_file.name, uploaded_file.getvalue(), "application/pdf")
+    }
+    data = {"conversation_id": conversation_id}
+    return safe_api_call("POST", "/upload-pdf", files=files, data=data)
+
+
+def delete_conversation(conversation_id):
+    """Delete a conversation with auth."""
+    return safe_api_call("DELETE", f"/conversations/{conversation_id}").ok if safe_api_call("DELETE", f"/conversations/{conversation_id}") else False
+
 
 # -----------------------------
 # SESSION STATE
@@ -181,13 +298,36 @@ st.caption("Your personal AI-powered study assistant")
 st.sidebar.title("Chat History")
 
 
-# New Chat button
-if st.sidebar.button("➕ New Chat", use_container_width=True):
+# Show auth or user UI based on state
+if is_authenticated():
+    # Authenticated user UI
+    st.sidebar.success(f"Logged in as: {st.session_state.username}")
+    show_logout_button()
 
-    st.session_state.conversation_id = None
-    st.session_state.messages = []
+    # New Chat button
+    if st.sidebar.button("➕ New Chat", use_container_width=True):
+        st.session_state.conversation_id = None
+        st.session_state.messages = []
+        st.rerun()
 
-    st.rerun()
+else:
+    # Unauthenticated user UI - show auth forms
+    st.sidebar.title("AI Learning Companion")
+    st.sidebar.caption("Distraction-free study assistant")
+
+    # Create tab-like experience with forms
+    auth_mode = st.sidebar.radio("", ["Login", "Register"], index=0)
+
+    if auth_mode == "Login":
+        show_login_form()
+    else:
+        show_register_form()
+
+    # Disabled features note
+    st.sidebar.info(
+        "Login or register to access your conversations, "
+        "memories, and PDFs."
+    )
 
 
 # -----------------------------
@@ -196,120 +336,92 @@ if st.sidebar.button("➕ New Chat", use_container_width=True):
 
 with st.sidebar.expander("🧠 Saved Memories", expanded=False):
 
-    memories = get_memories()
+    if is_authenticated():
+        memories = get_memories()
 
-    if memories:
+        if memories:
+            st.caption(f"{len(memories)} memories saved")
 
-        st.caption(f"{len(memories)} memories saved")
+            for memory in memories:
+                st.markdown(
+                    f"**{memory['category'].replace('_', ' ').title()}**"
+                )
+                st.write(memory["content"])
 
-        for memory in memories:
+                if st.button(
+                    "🗑️ Delete",
+                    key=f"delete_memory_{memory['id']}",
+                    use_container_width=True
+                ):
+                    if delete_memory(memory["id"]):
+                        st.success("Memory deleted!")
+                        st.rerun()
 
-            st.markdown(
-                f"**{memory['category'].replace('_', ' ').title()}**"
-            )
-
-            st.write(memory["content"])
-
-            if st.button(
-                "🗑️ Delete",
-                key=f"delete_memory_{memory['id']}",
-                use_container_width=True
-            ):
-
-                if delete_memory(memory["id"]):
-                    st.success("Memory deleted!")
-                    st.rerun()
-
-            st.divider()
-
+                st.divider()
+        else:
+            st.info("No saved memories yet.")
     else:
-
-        st.info("No saved memories yet.")
+        st.info("Log in to view your memories.")
 
 
 # -----------------------------
 # CHAT HISTORY
 # -----------------------------
 
-conversations = get_conversations()
+if is_authenticated():
+    conversations = get_conversations()
 
-for conversation in conversations:
+    for conversation in conversations:
+        title = conversation["title"]
+        conversation_id = conversation["conversation_id"]
 
-    title = conversation["title"]
-    conversation_id = conversation["conversation_id"]
+        col1, col2 = st.sidebar.columns([5, 1])
 
-    col1, col2 = st.sidebar.columns([5, 1])
-
-    with col1:
-
-        if st.button(
-            title,
-            key=conversation_id,
-            use_container_width=True
-        ):
-
-            st.session_state.conversation_id = conversation_id
-            st.session_state.messages = get_messages(conversation_id)
-
-            st.rerun()
-
-    with col2:
-
-        if st.button(
-            "🗑️",
-            key=f"delete_{conversation_id}"
-        ):
-
-            st.session_state.pending_delete_id = conversation_id
-            st.rerun()
-
-
-# -----------------------------
-# CONFIRM CONVERSATION DELETION
-# -----------------------------
-
-if "pending_delete_id" in st.session_state:
-
-    st.sidebar.warning(
-        "Are you sure you want to delete this conversation?"
-    )
-
-    col1, col2 = st.sidebar.columns(2)
-
-    with col1:
-
-        if st.button("Yes, Delete", key="confirm_delete"):
-
-            conversation_id = st.session_state.pending_delete_id
-
-            try:
-
-                response = requests.delete(
-                    f"{API_URL}/conversations/{conversation_id}",
-                    timeout=10
-                )
-
-                response.raise_for_status()
-
-                if st.session_state.conversation_id == conversation_id:
-
-                    st.session_state.conversation_id = None
-                    st.session_state.messages = []
-
-                del st.session_state.pending_delete_id
-
+        with col1:
+            if st.button(
+                title,
+                key=conversation_id,
+                use_container_width=True
+            ):
+                st.session_state.conversation_id = conversation_id
+                st.session_state.messages = get_messages(conversation_id)
                 st.rerun()
 
-            except requests.exceptions.RequestException as e:
+        with col2:
+            if st.button(
+                "🗑️",
+                key=f"delete_{conversation_id}"
+            ):
+                st.session_state.pending_delete_id = conversation_id
+                st.rerun()
 
-                st.sidebar.error(f"Deletion failed: {e}")
+    # Confirm conversation deletion
+    if "pending_delete_id" in st.session_state:
+        st.sidebar.warning("Are you sure you want to delete this conversation?")
 
-    with col2:
+        col1, col2 = st.sidebar.columns(2)
 
-        if st.button("Cancel", key="cancel_delete"):
+        with col1:
+            if st.button("Yes, Delete", key="confirm_delete"):
+                conversation_id = st.session_state.pending_delete_id
 
-            del st.session_state.pending_delete_id
-            st.rerun()
+                if delete_conversation(conversation_id):
+                    if st.session_state.conversation_id == conversation_id:
+                        st.session_state.conversation_id = None
+                        st.session_state.messages = []
+                    del st.session_state.pending_delete_id
+                    st.rerun()
+
+        with col2:
+            if st.button("Cancel", key="cancel_delete"):
+                del st.session_state.pending_delete_id
+                st.rerun()
+
+else:
+    # Show placeholder when not authenticated
+    st.sidebar.info(
+        "Log in to access your conversation history."
+    )
 
 
 # -----------------------------
@@ -317,7 +429,6 @@ if "pending_delete_id" in st.session_state:
 # -----------------------------
 
 for message in st.session_state.messages:
-
     with st.chat_message(message["role"]):
         st.write(message["content"])
 
@@ -340,20 +451,12 @@ if chat_input:
 
     # Upload attached PDFs first
     if uploaded_files:
-
         for uploaded_file in uploaded_files:
-
-            with st.spinner(
-                f"Processing {uploaded_file.name}..."
-            ):
-
-                result = upload_pdf(uploaded_file)
+            with st.spinner(f"Processing {uploaded_file.name}..."):
+                result = upload_pdf(uploaded_file, st.session_state.conversation_id)
 
             if result:
-
-                st.success(
-                    f"{uploaded_file.name} uploaded successfully!"
-                )
+                st.success(f"{uploaded_file.name} uploaded successfully!")
 
     # Process user's text message
     if user_message:
@@ -369,27 +472,23 @@ if chat_input:
 
         try:
 
-            # Connect to streaming endpoint
-            response = requests.post(
-                f"{API_URL}/chat/stream",
-                json={
-                    "message": user_message,
-                    "conversation_id": st.session_state.conversation_id
-                },
-                stream=True,
-                timeout=120
-            )
+            # Connect to streaming endpoint with auth headers
+            response = safe_api_call("POST", "/chat/stream", json={
+                "message": user_message,
+                "conversation_id": st.session_state.conversation_id
+            }, stream=True, timeout=120)
 
-            response.raise_for_status()
+            if response is None:
+                # 401 was already handled - user was logged out
+                st.stop()
 
-            # Get conversation ID
+            # Get conversation ID from response header
             st.session_state.conversation_id = response.headers.get(
                 "X-Conversation-ID"
             )
 
             # Display streaming AI response
             with st.chat_message("assistant"):
-
                 thinking_placeholder = st.empty()
 
                 thinking_placeholder.markdown(
@@ -407,13 +506,11 @@ if chat_input:
                 )
 
                 def generate():
-
                     first_chunk = True
 
                     for chunk in response_stream:
 
                         if chunk:
-
                             if first_chunk:
                                 thinking_placeholder.empty()
                                 first_chunk = False
@@ -433,18 +530,17 @@ if chat_input:
 
             response.close()
 
-        except requests.exceptions.ConnectionError:
-
-            st.error(
-                "Cannot connect to the backend. Is FastAPI running?"
-            )
-
-        except requests.exceptions.Timeout:
-
-            st.error(
-                "The request timed out. Please try again."
-            )
-
-        except requests.exceptions.RequestException as e:
-
+        except Exception as e:
+            # If we get here without the 401 handler redirecting us,
+            # show the error
             st.error(f"Request failed: {e}")
+
+else:
+    # When not authenticated, show welcome message if no conversation
+    if not is_authenticated() and not st.session_state.messages:
+        st.markdown(
+            "<div style='text-align: center; margin: 100px 0; color: #666;'>"
+            "Login to start chatting with your AI learning companion!</div>"
+            "</div>",
+            unsafe_allow_html=True
+        )
