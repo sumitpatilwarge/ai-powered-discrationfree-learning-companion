@@ -1,6 +1,7 @@
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
+import logging
 
 from langchain_groq import ChatGroq
 from langchain_core.messages import (
@@ -17,6 +18,8 @@ from backend.vector_store import (
 )
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 
 # -----------------------------
@@ -86,15 +89,28 @@ def build_memory_context(user_memories: list[dict]):
 # -----------------------------
 
 def pdf_retrieval_node(state: ChatState):
+    """
+    Enhanced PDF retrieval with multiple strategies:
+    - Standard similarity search for specific questions
+    - Document-wide retrieval for summaries
+    - MMR for diverse results
+    """
 
     conversation_id = state["conversation_id"]
+    user_id = state["user_id"]
     query = state["message"]
 
+    print(f"\n[DIAGNOSTIC pdf_retrieval_node]: conversation_id={conversation_id}, user_id={user_id}, query={query}")
+
+    # Normalize query: strip trailing question marks and other punctuation
+    # that can cause embedding tokenization mismatches in ChromaDB
+    query = query.rstrip('?!.')
+
     # Check whether this conversation has uploaded PDFs
-    pdf_exists = has_documents(conversation_id)
+    pdf_exists = has_documents(conversation_id, user_id)
+    print(f"[DIAGNOSTIC pdf_retrieval_node]: has_documents({conversation_id}, {user_id}) = {pdf_exists}")
 
     if not pdf_exists:
-
         return {
             "pdf_context": "",
             "pdf_sources": [],
@@ -102,16 +118,46 @@ def pdf_retrieval_node(state: ChatState):
             "rag_used": False
         }
 
+    # Detect if user wants a document-wide summary
+    summary_keywords = [
+        "summarize", "summary", "overview", "what is this document",
+        "tell me about this pdf", "what does this document",
+        "document about", "pdf about", "full summary",
+        "what is in the pdf", "read this pdf", "show me the pdf",
+        "what is in this document", "explain this pdf"
+    ]
+    wants_summary = any(keyword in query.lower() for keyword in summary_keywords)
+
+    # Choose search strategy
+    if wants_summary:
+        strategy = "document_wide"
+        k = 15
+    else:
+        strategy = "similarity"
+        k = 5
+
     # Search PDFs belonging to this conversation
     results = search_documents(
         query=query,
         conversation_id=conversation_id,
-        k=3
+        user_id=user_id,
+        k=k,
+        strategy=strategy
     )
+
+    # If similarity search returns no results, fall back to document-wide search
+    if not results and strategy == "similarity":
+        logger.info(f"Similarity search returned 0 results, falling back to document_wide strategy")
+        results = search_documents(
+            query=query,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            k=15,
+            strategy="document_wide"
+        )
 
     # No relevant information found
     if not results:
-
         return {
             "pdf_context": "",
             "pdf_sources": [],
@@ -119,29 +165,37 @@ def pdf_retrieval_node(state: ChatState):
             "rag_used": False
         }
 
-    # Combine retrieved PDF chunks
+    # Combine retrieved PDF chunks with source attribution
     pdf_context = ""
     pdf_sources = set()
+    page_refs = set()
 
     for document in results:
-
         pdf_context += (
-            document.page_content + "\n\n"
+            f"[Source: {document.metadata.get('source', 'Unknown')}"
+            f", Page: {document.metadata.get('page_num', 'N/A')}]\n"
+            f"{document.page_content}\n\n"
         )
 
         filename = document.metadata.get("source")
+        page_num = document.metadata.get("page_num")
 
         if filename:
             pdf_sources.add(filename)
+        if page_num:
+            page_refs.add(str(page_num))
 
-    print("\n========== PDF RETRIEVAL ==========")
-    print("RAG USED: True")
-    print("PDF SOURCES:", list(pdf_sources))
-    print("==================================")
+    logger.info("\n========== PDF RETRIEVAL ==========")
+    logger.info(f"RAG USED: True | Strategy: {'document_wide' if 'summary' in query.lower() else 'similarity'}")
+    logger.info(f"PDF SOURCES: {list(pdf_sources)}")
+    logger.info(f"PAGES: {sorted(page_refs)}")
+    logger.info(f"CHUNKS RETRIEVED: {len(results)}")
+    logger.info("==================================")
 
     return {
         "pdf_context": pdf_context,
         "pdf_sources": list(pdf_sources),
+        "page_references": sorted(page_refs),
         "source_status": "rag_used",
         "rag_used": True
     }
@@ -174,13 +228,21 @@ async def chatbot_node(state: ChatState):
         "pdf_context",
         ""
     )
+    pdf_sources = state.get("pdf_sources", [])
+    page_references = state.get("page_references", [])
 
     # Show notification only when PDF information is used
     source_label = ""
 
     if source_status == "rag_used":
-
         source_label = "📄 Answered using uploaded PDF"
+
+    # Build source info for LLM
+    source_info = ""
+    if pdf_sources:
+        source_info += f"\nUploaded PDF(s): {', '.join(pdf_sources)}"
+    if page_references:
+        source_info += f"\nRelevant pages: {', '.join(sorted(page_references))}"
 
     # System instructions
     system_prompt = f"""
@@ -207,13 +269,14 @@ TEACHING BEHAVIOUR:
 
 PDF INSTRUCTIONS:
 
-RAG STATUS: {source_status}
+RAG STATUS: {source_status}{source_info}
 
 RETRIEVED PDF CONTENT:
 {pdf_context if pdf_context else "No relevant PDF content was retrieved."}
 
 If RAG STATUS is "rag_used":
 - Answer using the retrieved PDF content.
+- Reference specific pages when possible (e.g., "On page 3, the document states...").
 - Do not invent facts that are not supported by the retrieved content.
 - If the answer is not fully available in the retrieved content,
   clearly explain what information is missing.
@@ -300,16 +363,9 @@ Your goal is to make learning feel easy, interactive, and enjoyable.
     if not isinstance(reply_content, str):
         reply_content = str(reply_content)
 
-    # Add notification only when PDF was used
-    if source_label:
-
-        final_reply = (
-            source_label + "\n\n" + reply_content
-        )
-
-    else:
-
-        final_reply = reply_content
+    # Source label is streamed to frontend separately (lines 321-323)
+    # Save only the clean reply content to database
+    final_reply = reply_content
 
     return {
         "messages": messages + [response] if response else messages,

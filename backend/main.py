@@ -1,6 +1,7 @@
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi.security import OAuth2PasswordBearer
+from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi import BackgroundTasks
 from sqlalchemy.orm import Session
@@ -8,7 +9,9 @@ from sqlalchemy import func, or_
 from jose import JWTError
 
 import uuid
+from datetime import timedelta
 import os as os_path
+import logging
 
 from backend.schemas import ChatRequest, ChatResponse, ConversationSummary
 from backend.ai.graph import chatbot_graph
@@ -18,9 +21,12 @@ from backend.ai.memory import (
 )
 from backend.database import get_db, create_tables, SessionLocal
 from backend.models import ChatMessage, UserMemory, User
-from backend.pdf_processor import extract_text_from_pdf, split_text_into_chunks
+from backend.pdf_processor import extract_text_from_pdf, split_pages_into_chunks
 from backend.vector_store import store_documents, has_documents, search_documents, vector_store
-from backend.auth import authenticate_user, create_access_token, get_current_user, ACCESS_TOKEN_EXPIRE_MINUTES, get_db as get_db_dep
+from backend.auth import authenticate_user, create_access_token, get_password_hash, get_current_user, ACCESS_TOKEN_EXPIRE_MINUTES
+from backend.database import get_db as get_db_dep
+
+logger = logging.getLogger(__name__)
 
 
 app = FastAPI(
@@ -51,9 +57,20 @@ def get_user_token(user_id: str):
     return access_token
 
 
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
+
 @app.get("/auth/me")
-def read_current_user(current_user: User = Depends(get_current_user)):
+def read_current_user(
+    db: Session = Depends(get_db),
+    token: str = Depends(oauth2_scheme)
+):
     """Get current authenticated user."""
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication credentials"
+        )
     return {
         "id": current_user.id,
         "username": current_user.username,
@@ -74,7 +91,7 @@ def register(
             status_code=400,
             detail="Username already registered"
         )
-    
+
     # Create new user with hashed password
     hashed_pass = get_password_hash(password)
     new_user = User(
@@ -85,10 +102,10 @@ def register(
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    
+
     # Create access token
     access_token = get_user_token(new_user.id)
-    
+
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -112,7 +129,7 @@ def login(
             status_code=401,
             detail="Incorrect username or password"
         )
-    
+
     access_token = get_user_token(user.id)
     return {
         "access_token": access_token,
@@ -126,7 +143,8 @@ def login(
 
 @app.post("/auth/logout")
 def logout(
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    token: str = Depends(oauth2_scheme)
 ):
     """Logout user (client should discard token)."""
     return {"message": "Successfully logged out"}
@@ -148,11 +166,17 @@ def get_conversation_id_from_user(request: Request,
 
 # Normal chat endpoint
 @app.post("/chat", response_model=ChatResponse)
-def chat(
+async def chat(
     request: ChatRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication credentials"
+        )
 
     conversation_id = request.conversation_id or str(uuid.uuid4())
 
@@ -173,6 +197,7 @@ def chat(
     graph_input = {
         "message": request.message,
         "conversation_id": conversation_id,
+        "user_id": current_user.id,
         "history": [
             {
                 "role": msg.role,
@@ -183,14 +208,15 @@ def chat(
         "user_memories": user_memories
     }
 
-    # Execute LangGraph
-    result = chatbot_graph.invoke(graph_input)
+    # Execute LangGraph (async)
+    result = await chatbot_graph.ainvoke(graph_input)
 
     ai_reply = result["reply"]
 
     # Save user message
     user_message = ChatMessage(
         conversation_id=conversation_id,
+        user_id=current_user.id,
         role="user",
         content=request.message
     )
@@ -198,6 +224,7 @@ def chat(
     # Save assistant message
     assistant_message = ChatMessage(
         conversation_id=conversation_id,
+        user_id=current_user.id,
         role="assistant",
         content=ai_reply
     )
@@ -211,7 +238,7 @@ def chat(
 
     saved_count = save_extracted_memories(
         db,
-        USER_ID,
+        current_user.id,
         extracted_memories
     )
 
@@ -228,14 +255,43 @@ def chat(
 async def chat_stream(
     request: ChatRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication credentials"
+        )
 
     conversation_id = request.conversation_id or str(uuid.uuid4())
 
+    print(f"\n[DIAGNOSTIC /chat/stream]: request.conversation_id={request.conversation_id}, resolved_conv_id={conversation_id}, user_id={current_user.id}, message={request.message}")
+
+    # Verify conversation ownership if conversation_id was provided
+    if request.conversation_id:
+        # Check if ANY messages exist for this conversation_id (regardless of user)
+        existing_any = db.query(ChatMessage).filter(
+            ChatMessage.conversation_id == conversation_id
+        ).first()
+
+        if existing_any:
+            # Conversation exists - verify it belongs to current user
+            existing = db.query(ChatMessage).filter(
+                ChatMessage.conversation_id == conversation_id,
+                ChatMessage.user_id == current_user.id
+            ).first()
+            if not existing:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Conversation not found or access denied"
+                )
+        # If no messages exist for this conversation_id, allow it (new conversation)
+
     # Retrieve previous messages (user's own)
     previous_messages = db.query(ChatMessage).filter(
-        ChatMessage.conversation_id == conversation_id
+        ChatMessage.conversation_id == conversation_id,
+        ChatMessage.user_id == current_user.id
     ).order_by(
         ChatMessage.id.desc()
     ).limit(20).all()
@@ -248,6 +304,7 @@ async def chat_stream(
     # Save user message before streaming
     user_message = ChatMessage(
         conversation_id=conversation_id,
+        user_id=current_user.id,
         role="user",
         content=request.message
     )
@@ -259,6 +316,7 @@ async def chat_stream(
     graph_input = {
         "message": request.message,
         "conversation_id": conversation_id,
+        "user_id": current_user.id,
         "history": [
             {
                 "role": msg.role,
@@ -307,6 +365,7 @@ async def chat_stream(
 
                     assistant_message = ChatMessage(
                         conversation_id=conversation_id,
+                        user_id=current_user.id,
                         role="assistant",
                         content=full_reply
                     )
@@ -326,7 +385,7 @@ async def chat_stream(
                 # Save extracted memories
                 saved_count = save_extracted_memories(
                     db,
-                    USER_ID,
+                    current_user.id,
                     extracted_memories
                 )
 
@@ -347,24 +406,41 @@ async def chat_stream(
 @app.get("/conversations", response_model=list[ConversationSummary])
 def get_conversations(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    """Fetch all conversations for current user."""
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
 
-    conversations = db.query(ChatMessage).filter(
+    # Use subquery to get latest message per conversation
+    latest_messages = db.query(
+        ChatMessage.conversation_id,
+        func.max(ChatMessage.id).label("max_id")
+    ).filter(
         ChatMessage.user_id == current_user.id
     ).filter(
         ChatMessage.conversation_id.isnot(None)
     ).group_by(
         ChatMessage.conversation_id
+    ).subquery()
+
+    conversations = db.query(ChatMessage).join(
+        latest_messages, ChatMessage.id == latest_messages.c.max_id
+    ).filter(
+        ChatMessage.user_id == current_user.id
     ).order_by(
-        func.max(ChatMessage.id).desc()
+        ChatMessage.conversation_id
     ).all()
 
     result = []
 
     for conversation in conversations:
 
-        conversation_id = conversation[0]
+        conversation_id = conversation.conversation_id
 
         first_message = db.query(ChatMessage).filter(
             ChatMessage.conversation_id == conversation_id,
@@ -391,8 +467,14 @@ def get_conversations(
 def get_conversation_messages(
     conversation_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
 
     # Verify conversation belongs to current user
     message = db.query(ChatMessage).filter(
@@ -426,8 +508,14 @@ def get_conversation_messages(
 def delete_conversation(
     conversation_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
 
     # Verify conversation belongs to current user
     message = db.query(ChatMessage).filter(
@@ -453,66 +541,82 @@ def delete_conversation(
     }
 
 
-# Upload PDF and store its content in Chroma
+# Upload PDF - re-enabled with full RAG pipeline
 @app.post("/upload-pdf")
 async def upload_pdf(
     file: UploadFile = File(...),
-    conversation_id: str = Form(...),
+    conversation_id: str | None = Form(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication credentials"
+        )
 
-    if not file.filename.lower().endswith(".pdf"):
+    # Generate a unique document_id for this upload
+    import uuid
+    document_id = str(uuid.uuid4())
 
+    # Validate: if conversation_id provided, verify user owns this conversation
+    if conversation_id:
+        from backend.models import ChatMessage
+        existing = db.query(ChatMessage).filter(
+            ChatMessage.conversation_id == conversation_id,
+            ChatMessage.user_id == current_user.id
+        ).first()
+        if not existing:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found or access denied"
+            )
+
+    # Extract text from uploaded PDF
+    from backend.pdf_processor import extract_text_from_pdf
+    import io
+
+    pdf_content = await file.read()
+    extract_result = extract_text_from_pdf(io.BytesIO(pdf_content))
+
+    if not extract_result["has_text"]:
         raise HTTPException(
             status_code=400,
-            detail="Only PDF files are allowed"
+            detail="PDF contains no extractable text"
         )
 
-    # Verify conversation belongs to current user
-    conversation = db.query(ChatMessage).filter(
-        ChatMessage.conversation_id == conversation_id,
-        ChatMessage.user_id == current_user.id
-    ).first()
+    # Chunk the content using the processor's chunking function
+    from backend.pdf_processor import split_pages_into_chunks
+    chunks = split_pages_into_chunks(extract_result["pages"])
 
-    if not conversation:
-        # Create conversation if it doesn't exist yet (for new uploads)
-        conversation = ChatMessage(
-            conversation_id=conversation_id,
-            user_id=current_user.id,
-            role="system",
-            content=""
-        )
-        db.add(conversation)
-        db.commit()
+    # Store in ChromaDB with triple-key metadata (user_id, conversation_id, document_id)
+    from backend.vector_store import store_documents
+    new_conv_id = conversation_id or str(uuid.uuid4())
 
-    # Sanitize filename to prevent path traversal
-    safe_name = f"{uuid4()}_{os_path.basename(file.filename)}"
-    file_path = f"uploads/{safe_name}"
+    print(f"\n[DIAGNOSTIC /upload-pdf]: filename={file.filename}, conversation_id={conversation_id}, assigned_conv_id={new_conv_id}, user_id={current_user.id}, chunks_count={len(chunks)}")
 
-    with open(file_path, "wb") as pdf_file:
-        pdf_file.write(await file.read())
-
-    # Extract text from PDF
-    extracted_text = extract_text_from_pdf(file_path)
-
-    # Split text into chunks
-    chunks = split_text_into_chunks(extracted_text)
-
-    # Store chunks in Chroma with user_id and conversation_id
-    stored_count = store_documents(
-        chunks,
-        file.filename,
-        conversation_id,
-        current_user.id  # Pass user_id for isolation
+    n_stored = store_documents(
+        chunks=chunks,
+        filename=file.filename,
+        conversation_id=new_conv_id,
+        user_id=current_user.id,
+        document_id=document_id
     )
 
+    print(f"[DIAGNOSTIC /upload-pdf]: n_stored={n_stored}")
+    from backend.vector_store import has_documents, search_documents
+    has_docs = has_documents(new_conv_id, current_user.id)
+    print(f"[DIAGNOSTIC /upload-pdf]: immediate has_documents({new_conv_id}, {current_user.id}) = {has_docs}")
+
+    search_res = search_documents("summarize", new_conv_id, current_user.id, strategy="document_wide")
+    print(f"[DIAGNOSTIC /upload-pdf]: immediate search_documents count = {len(search_res)}")
+
     return {
-        "message": "PDF uploaded and processed successfully",
-        "filename": file.filename,
-        "conversation_id": conversation_id,
-        "total_chunks": len(chunks),
-        "stored_chunks": stored_count
+        "message": f"PDF uploaded successfully with {n_stored} chunks",
+        "document_id": document_id,
+        "conversation_id": new_conv_id,
+        "chunks_stored": n_stored
     }
 
 
@@ -520,8 +624,14 @@ async def upload_pdf(
 @app.get("/memories")
 def get_memories(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
 
     memories = db.query(UserMemory).filter(
         UserMemory.user_id == current_user.id
@@ -544,8 +654,14 @@ def get_memories(
 def delete_memory(
     memory_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    token: str = Depends(oauth2_scheme)
 ):
+    current_user = get_current_user(db, token)
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
 
     memory = db.query(UserMemory).filter(
         UserMemory.id == memory_id,

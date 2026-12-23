@@ -13,6 +13,9 @@ class ChatState(TypedDict, total=False):
     # Active conversation
     conversation_id: str
 
+    # User ID for vector store isolation
+    user_id: str
+
     # Previous conversation messages
     history: list[dict[str, str]]
 

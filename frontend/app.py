@@ -1,5 +1,6 @@
 import streamlit as st
 import requests
+import uuid
 
 # -----------------------------
 # CUSTOM CSS
@@ -111,9 +112,9 @@ def get_auth_headers():
 def show_login_form():
     """Display login form in sidebar."""
     st.sidebar.title("🔑 Login")
-    with st.form(key="login_form", clear_on_submit=True):
+    with st.sidebar.form(key="login_form", clear_on_submit=True):
         username = st.text_input("Username", key="login_username")
-        password = st.password_input("Password", key="login_password")
+        password = st.text_input("Password", type="password", key="login_password")
         login_button = st.form_submit_button("Login", use_container_width=True)
 
         if login_button and username and password:
@@ -147,9 +148,9 @@ def show_login_form():
 def show_register_form():
     """Display register form in sidebar."""
     st.sidebar.title("📝 Register")
-    with st.form(key="register_form", clear_on_submit=True):
+    with st.sidebar.form(key="register_form", clear_on_submit=True):
         new_username = st.text_input("Choose a username", key="reg_username")
-        new_password = st.password_input("Choose a password", key="reg_password")
+        new_password = st.text_input("Choose a password", type="password", key="reg_password")
         register_button = st.form_submit_button("Register", use_container_width=True)
 
         if register_button and new_username and new_password:
@@ -222,7 +223,12 @@ def safe_api_call(method, endpoint, **kwargs):
             st.error("Your session has expired. Please log in again.")
             st.rerun()
         else:
-            st.error(f"API error: {e}")
+            # Show actual validation error body for 422
+            try:
+                error_detail = response.json()
+                st.error(f"API error ({response.status_code}): {error_detail}")
+            except:
+                st.error(f"API error: {e}")
         return None
 
     except requests.exceptions.ConnectionError:
@@ -304,9 +310,10 @@ if is_authenticated():
     st.sidebar.success(f"Logged in as: {st.session_state.username}")
     show_logout_button()
 
-    # New Chat button
+    # New Chat button - generate a fresh conversation_id
+    # so a new conversation starts without PDF context from previous chat
     if st.sidebar.button("➕ New Chat", use_container_width=True):
-        st.session_state.conversation_id = None
+        st.session_state.conversation_id = str(uuid.uuid4())
         st.session_state.messages = []
         st.rerun()
 
@@ -315,8 +322,12 @@ else:
     st.sidebar.title("AI Learning Companion")
     st.sidebar.caption("Distraction-free study assistant")
 
-    # Create tab-like experience with forms
-    auth_mode = st.sidebar.radio("", ["Login", "Register"], index=0)
+    auth_mode = st.sidebar.radio(
+        "Authentication",
+        ["Login", "Register"],
+        index=0,
+        label_visibility="collapsed"
+    )
 
     if auth_mode == "Login":
         show_login_form()
@@ -434,7 +445,7 @@ for message in st.session_state.messages:
 
 
 # -----------------------------
-# CHAT INPUT WITH PDF ATTACHMENT
+# CHAT INPUT (text + PDF upload)
 # -----------------------------
 
 chat_input = st.chat_input(
@@ -446,17 +457,30 @@ chat_input = st.chat_input(
 
 if chat_input:
 
-    user_message = chat_input.text
-    uploaded_files = chat_input.files
+    # Extract text message and uploaded files from chat_input
+    # In Streamlit 1.68+, chat_input is an object with .text and .files attributes
+    user_message = chat_input.text if hasattr(chat_input, 'text') else chat_input
+    uploaded_files = chat_input.files if hasattr(chat_input, 'files') else []
 
-    # Upload attached PDFs first
+    # Process uploaded PDF files first
     if uploaded_files:
         for uploaded_file in uploaded_files:
-            with st.spinner(f"Processing {uploaded_file.name}..."):
-                result = upload_pdf(uploaded_file, st.session_state.conversation_id)
+            if uploaded_file.type == "application/pdf" or uploaded_file.name.lower().endswith('.pdf'):
+                with st.spinner(f"Processing {uploaded_file.name}..."):
+                    result = upload_pdf(uploaded_file, st.session_state.conversation_id)
 
-            if result:
-                st.success(f"{uploaded_file.name} uploaded successfully!")
+                if result:
+                    st.success(f"{uploaded_file.name} uploaded successfully!")
+                    # Update conversation_id from upload response JSON so subsequent chats use the same conversation
+                    try:
+                        upload_data = result.json()
+                        new_conv_id = upload_data.get("conversation_id")
+                        if new_conv_id:
+                            st.session_state.conversation_id = new_conv_id
+                    except Exception:
+                        pass
+                else:
+                    st.error(f"Failed to upload {uploaded_file.name}")
 
     # Process user's text message
     if user_message:
